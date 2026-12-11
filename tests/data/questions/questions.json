@@ -1,0 +1,10 @@
+{
+  "q_cup_colour": "What colour is the cup I am holding?",
+  "q_box_label": "What does the label on the box say?",
+  "q_bottle_text": "What is written on the bottle?",
+  "q_ball_colour": "What colour is the ball?",
+  "q_count": "How many objects are on the desk in front of me?",
+  "q_holding_now": "What am I holding now?",
+  "q_first_then_now": "What did I show you first, and what am I showing you now?",
+  "q_light": "Is the room bright, or is it dark right now?"
+}

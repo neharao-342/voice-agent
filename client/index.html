@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Realtime Multimodal Voice Agent</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <h1>Realtime Multimodal Voice Agent</h1>
+    <div class="conn"><span id="modeBadge" class="badge"></span><span id="connDot" class="dot off"></span><span id="connText">disconnected</span></div>
+  </header>
+
+  <main>
+    <section class="left">
+      <video id="preview" autoplay playsinline muted></video>
+      <div class="controls">
+        <button id="startBtn">Start mic + camera</button>
+        <button id="stopBtn" disabled>Stop</button>
+      </div>
+
+      <div class="vad">
+        <div class="vad-row">
+          <span id="speakBadge" class="badge">silent</span>
+          <span id="agentBadge" class="badge">agent idle</span>
+          <span class="label">speech probability</span>
+        </div>
+        <div class="meter"><div id="vadBar"></div><div id="vadThresh"></div></div>
+      </div>
+
+      <h2>Keyframes kept <span class="label" id="kfSummary"></span></h2>
+      <div id="kfStrip" class="strip"></div>
+
+      <h2>Last turn: images the model will see</h2>
+      <div id="ctxImgs" class="strip"></div>
+      <div id="ctxInfo" class="label">speak to see a turn</div>
+    </section>
+
+    <section class="right">
+      <h2>Conversation</h2>
+      <div id="chat" class="chat"><div class="label">Click Start and ask something about what the camera sees.</div></div>
+
+      <h2>Last turn latency</h2>
+      <table class="stats">
+        <tr><td><b>TTFAB</b> (end-of-turn detected → first audio byte sent)</td><td id="lTtfab">–</td></tr>
+        <tr><td>…measured in the browser (speech_end received → audio received)</td><td id="lClient">–</td></tr>
+        <tr><td>…from when your voice actually stopped (incl. VAD silence wait)</td><td id="lVoice">–</td></tr>
+        <tr><td>Speculative head start (pipeline began before end-of-turn)</td><td id="lSpec">–</td></tr>
+        <tr><td>Speech-to-text</td><td id="lStt">–</td></tr>
+        <tr><td>Keyframe selection (images)</td><td id="lVis">–</td></tr>
+        <tr><td>VLM time to first token</td><td id="lTtft">–</td></tr>
+        <tr><td>TTS first chunk</td><td id="lTts">–</td></tr>
+        <tr><td>Prompt tokens (API) / est. image tokens</td><td id="lTok">–</td></tr>
+      </table>
+
+      <h2>Last barge-in (interruption)</h2>
+      <table class="stats">
+        <tr><td>Your speech onset → barge-in confirmed (VAD)</td><td id="bDetect">–</td></tr>
+        <tr><td>Confirmed → stop message sent (server)</td><td id="bSent">–</td></tr>
+        <tr><td>Stop message received → playback stopped (browser)</td><td id="bStop">–</td></tr>
+        <tr><td>Audio output latency (device, estimate)</td><td id="bOut">–</td></tr>
+        <tr><td><b>Confirmed → audio silent</b> (target &lt; 150 ms)</td><td id="bTotal">–</td></tr>
+        <tr><td>Generation cancelled after / queued frames dropped</td><td id="bGen">–</td></tr>
+      </table>
+
+      <h2>Transport</h2>
+      <table class="stats">
+        <tr><td>Round-trip time</td><td id="sRtt">–</td></tr>
+        <tr><td>Audio frames/s (server)</td><td id="sAfps">–</td></tr>
+        <tr><td>Audio kbps</td><td id="sAkbps">–</td></tr>
+        <tr><td>Video fps (server)</td><td id="sVfps">–</td></tr>
+        <tr><td>Video kbps</td><td id="sVkbps">–</td></tr>
+        <tr><td>Dropped (audio / video / client-skipped)</td><td id="sDrop">–</td></tr>
+        <tr><td>VAD inference mean / max</td><td id="sVad">–</td></tr>
+        <tr><td>Video fps requested (adaptive)</td><td id="sFpsT">–</td></tr>
+        <tr><td>Keyframes kept / frames received</td><td id="sKeep">–</td></tr>
+        <tr><td>Frame filter cost mean / max</td><td id="sFilt">–</td></tr>
+        <tr><td>Reconnects</td><td id="sRecon">0</td></tr>
+      </table>
+
+      <h2>Events</h2>
+      <ol id="log" class="log"></ol>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

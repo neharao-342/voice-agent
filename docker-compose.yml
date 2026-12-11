@@ -1,0 +1,11 @@
+services:
+  agent:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./logs:/app/logs        # session logs (latency data) end up on your machine
+    restart: unless-stopped
