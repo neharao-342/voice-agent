@@ -1,475 +1,509 @@
 # Real-Time Multimodal Voice Agent
 
-Streams webcam video and microphone audio from the browser to a Python server over a WebSocket. The goal is a spoken reply that starts in under 500 ms after the user stops talking, and that stops in under 150 ms when the user interrupts.
+A real-time voice and vision AI agent that streams microphone audio and webcam video from a browser to a Python server over WebSockets. It detects speech, selects useful visual frames, processes spoken questions, and generates spoken responses.
 
-**Status:** all four phases are done:
-* Phase 1: streaming ingestion and VAD
-* Phase 2: dynamic visual buffering and token optimisation
-* Phase 3: pipelined streaming inference (speech-to-text → vision-language model → text-to-speech)
-* Phase 4: barge-in with a reference-based echo guard, and profiling
+**Project status:** All four development phases have been implemented.
 
-**Headline numbers (measured, see the results sections):**
-* **VAD:** F1 0.984, with 0 false turns on noisy test audio.
-* **Frames:** 96% dropped, while catching 96.5% of scene changes.
-* **Visual context:** 55% fewer image tokens than 1 fps sampling, with higher coverage.
-* **Pipeline overhead:** under 10 ms.
-* **Barge-in:** playback stops **~100 ms after the user starts speaking**, and **under 2 ms after the interruption is confirmed**. Zero false interruptions from speaker echo.
+- **Phase 1:** Streaming audio/video ingestion and voice activity detection (VAD).
+- **Phase 2:** Dynamic visual buffering, keyframe selection, and token optimisation.
+- **Phase 3:** Pipelined streaming inference: speech-to-text → vision-language model → text-to-speech.
+- **Phase 4:** Barge-in interruption handling and reference-based echo guard implementation.
+
+> **Evaluation note:** Results below distinguish offline evaluations, simulated tests, and real-browser observations. Live barge-in performance has not yet been successfully verified end-to-end.
+
+## Headline results
+
+| Component | Verified result |
+|---|---|
+| VAD | F1 = **0.984**, 48/48 labelled speech turns detected |
+| Visual filtering | **96.3%** of frames dropped |
+| Scene detection | **96.5%** scene recall (55/57) |
+| Visual context selection | **9.8%** of the all-frames image-token baseline |
+| End-to-end benchmark | **8/8** scenarios completed successfully, one run each |
+| WebSocket reconnect | **10/10** reconnect cycles successful |
+| Phase 4 | Interruption and echo-guard logic implemented; live performance not yet verified |
 
 ---
 
 ## Architecture
 
-```
-Browser                                         Server (FastAPI + asyncio, one Session per connection)
-───────                                         ───────────────────────────────────────────────────────
-mic ─► AudioWorklet (48k→16k, PCM16, 32 ms) ─┐
-                                             ├─► WebSocket /ws ─► receiver ─┬─ audio_q ─► vad_worker (Silero ONNX + segmenter)
-webcam ─► canvas ─► JPEG @ 2–5 fps ──────────┘   (binary frames)           └─ frame slot (newest only) ─► video_worker
-          ▲ (adaptive: video_rate)                                                     (FrameFilter → KeyframeBuffer)
-          │                                                                              │
-          │                   EventBus: speech_start · speech_end · vad_prob · keyframe · visual_context · stats
-          │                                                                              │
-          │                             turn_vision: on speech_end → flush + select ≤3 keyframes ─┤
-          └──────────────────────────── video_rate_controller: static scene → 2 fps ─────────────┤
-                                                                                                │
-  agent (Phase 3): speech_pause ─► STT (Groq Whisper) ─► vision_for_turn() ─► VLM stream (Groq Qwen) ─► chunker ─► TTS (Piper, local)
-                   speech_resume ─► cancel          speech_end ─► open the audio gate ──────────────────────────────┐
-  barge-in (Phase 4): every mic frame while the agent talks ─► Silero p + loudness vs predicted echo (echo.py)     │
-                   ─► on_barge_in(): stop message via priority queue ─► purge queued audio ─► cancel VLM/TTS     │
-                                                                                                                     ▼
-UI (VAD, keyframes, chat, latency) ◄── JSON + PCM audio frames ◄── sender ◄── out_q ◄── client_forwarder / send_audio()
-                                                                logger ─► logs/session-*.jsonl
-```
+The browser captures audio and video and sends them to a FastAPI server over a WebSocket. The server separates audio and video processing into asynchronous tasks.
 
-Design points:
+### Main processing flow
 
-* **Decoupled stages.** Each stage is its own asyncio task. Stages talk only through queues and a publish/subscribe `EventBus`. Later phases (STT, VLM, TTS, barge-in) subscribe to `speech_end` and `speech_start` without changing ingestion code.
-* **Single writer.** Only the `sender` task writes to the socket, so messages never interleave.
-* **Backpressure.**
-  * Audio queue is bounded. If it fills, the oldest frame is dropped and counted, so the socket is never blocked.
-  * Video keeps only the newest frame.
-  * The browser skips video frames when `ws.bufferedAmount` is high. Audio always goes first.
-* **Robustness.**
-  * Malformed messages are counted and reported, and never crash the session.
-  * The client reconnects with exponential backoff (0.5 s → 8 s).
-  * A ping/pong runs every 2 s to measure round-trip time.
-  * All tasks are cancelled and cleaned up on disconnect.
-* **VAD.**
-  * Model: Silero VAD v5 run directly with ONNX Runtime on CPU (no PyTorch needed), about 0.15 ms per 32 ms frame.
-  * Hysteresis: speech starts at probability ≥ 0.5 and ends below 0.35.
-  * Minimum speech of 96 ms, so clicks and knocks don't start a turn.
-  * Minimum silence of 320 ms, so pauses between words don't end a turn.
-  * 256 ms of pre-roll, so the first syllable isn't cut off.
+1. **Audio ingestion:** The browser AudioWorklet converts microphone audio to 16 kHz mono PCM16 in 32 ms frames.
+2. **Video ingestion:** Webcam frames are captured as JPEG images at an adaptive rate of 2–5 FPS.
+3. **Speech detection:** Silero VAD detects speech starts, pauses, and ends.
+4. **Visual filtering:** The FrameFilter detects meaningful scene changes and stores selected keyframes.
+5. **Turn processing:** At the end of a speech turn, the server selects up to three useful images.
+6. **Inference:** Whisper transcribes the audio, a vision-language model generates a response, and Piper synthesises speech.
+7. **Audio delivery:** The server streams generated audio back to the browser.
+8. **Interruption handling:** Phase 4 monitors microphone input while the agent is speaking and can cancel generation and queued audio when a barge-in is confirmed.
 
-* **Visual buffering (Phase 2).** See [Phase 2 design](#phase-2-dynamic-visual-buffering) below.
+### Design principles
+
+- **Decoupled stages:** Independent asyncio tasks communicate through queues and a publish/subscribe EventBus.
+- **Single writer:** Only the sender task writes to the WebSocket.
+- **Backpressure:** Audio queues are bounded; video retains the newest frame instead of accumulating a backlog.
+- **Robustness:** Malformed messages are handled without crashing the session.
+- **Reconnection:** The browser reconnects using exponential backoff.
+- **Session logging:** Events and performance metrics are recorded in JSONL files.
 
 ### Wire protocol
 
-Binary messages: `[1 byte type][float64 LE timestamp ms][payload]`
+Binary messages use the format:
 
-| type | direction | payload |
+`[1 byte type][float64 LE timestamp ms][payload]`
+
+| Type | Direction | Payload |
 |---|---|---|
-| `0x01` | client → server | PCM16 mono 16 kHz audio (512 samples = 32 ms) |
-| `0x02` | client → server | JPEG frame |
-| `0x03` | server → client | PCM16 TTS audio (Phase 3) |
+| `0x01` | Client → server | PCM16 mono 16 kHz audio |
+| `0x02` | Client → server | JPEG video frame |
+| `0x03` | Server → client | PCM16 TTS audio |
 
-Control messages are JSON text: `hello`, `ping`/`pong`, `speech_start`, `speech_end`, `vad_prob`, `stats`, `error`, `keyframe`, `visual_context`, and `video_rate` (server → client: change the capture fps).
-
----
-
-## Phase 2: dynamic visual buffering
-
-The problem: a webcam at 5 fps produces 300 frames a minute. Sending them all to a vision-language model would blow up the context window, the token cost and the latency. Sending a single snapshot when the user stops talking misses anything shown *while* they were talking ("this one… and now this one").
-
-The design has four layers, from cheapest to most selective:
-
-1. **Adaptive capture rate (at the source).**
-   * After 3 s with no visual change, and while the user isn't talking, the server sends `video_rate: 2`. The browser then captures and uploads fewer frames.
-   * Any change, or `speech_start`, switches it back to 5 fps.
-   * This saves bandwidth, JPEG encoding in the browser, and decoding on the server.
-
-2. **FrameFilter (`server/app/vision.py`).** Checks each frame for new information in about 2.8 ms.
-   * Decodes the JPEG directly to 160×120 using libjpeg DCT scaling, which is about 4× cheaper than a full decode.
-   * Converts to YCbCr and pools to an 80×60 signature.
-   * Compares to the last keyframe on an 8×6 grid and takes the **maximum** cell change. A small new object or a changed label still counts, while sensor noise averages out inside each cell.
-   * Removes global brightness first, so auto-exposure flicker is ignored. A real lights-on/off change is caught by a separate brightness threshold.
-   * Compares colour channels too, so a red→green swap with the same brightness counts.
-   * **Shift-tolerant:** each pixel is compared within ±1 signature pixel (about 8 px at 640×480), so a person swaying or the camera jittering doesn't count.
-   * **Adaptive noise floor:** thresholds never go below 3× the camera's median frame-to-frame noise.
-   * **Settle before keeping:** after a change, it waits for 2 calm frames and keeps that frame. This gives "the object being held up" rather than a blurred hand.
-     * If the scene never settles, it keeps the **sharpest** frame (by variance of the Laplacian) within 800 ms.
-     * Later, if the scene settles and differs from that frame, or is visibly sharper, it replaces it with a clean one.
-
-3. **KeyframeBuffer.** Holds the last 8 keyframes.
-   * Each is resized to 512 px and JPEG/base64-encoded **when it is kept**, so no image work sits on the critical path when the user stops talking.
-
-4. **Per-turn selection.** On `speech_end`, the server:
-   * **Flushes** any change still in progress, so the model sees the current scene.
-   * Always includes the newest keyframe, which shows what the camera sees now.
-   * Greedily adds up to 2 more of the most *different* keyframes from the user's turn, including what was on screen when they started talking.
-   * Skips near-duplicates.
-
-   This bounds image tokens per turn, and spends them only on images that differ.
-
-The browser shows the kept keyframes, and for every turn, exactly which images would be sent and how many tokens that saves.
+Control events use JSON text messages.
 
 ---
 
-## Phase 3: pipelined streaming inference
+## Phase 1: Audio/video ingestion and VAD
 
-| Stage | Model | Runs on | Why |
-|---|---|---|---|
-| Speech-to-text | `whisper-large-v3-turbo` | Groq (free tier) | Very fast; WAV and `language=en` lower latency further |
-| Vision + reasoning | `qwen/qwen3.8-27b` | Groq (free tier) | Groq's vision model; up to 3 images/request; streaming; thinking turned off with `reasoning_effort: none` |
-| Text-to-speech | Piper `en_US-lessac-medium` | Your CPU | Free, no network, about 50–150 ms per short phrase |
+The first phase establishes real-time browser-to-server communication and reliable speech segmentation.
 
-Without a `GROQ_API_KEY` the server runs in **mock mode**. Speech-to-text and the vision model are simulated (180 ms and 250 ms), so the whole pipeline, the UI and the benchmark can be tested offline.
+### Audio pipeline
 
-**How it stays fast:**
+- Browser AudioWorklet captures microphone audio.
+- Audio is converted from the browser's input sample rate to 16 kHz.
+- Audio is transmitted as PCM16 mono frames of 32 ms.
+- A bounded queue prevents slow processing from blocking the WebSocket.
 
-1. **Speculative start.** The VAD emits `speech_pause` after just 128 ms of silence, and the whole reply pipeline starts then.
-   * The reply's audio waits behind a gate until `speech_end` (320 ms) confirms the turn is over.
-   * If the user keeps talking (`speech_resume`), the speculative reply is cancelled.
-   * Effect: about 190 ms of the end-of-turn silence wait is overlapped with model work.
-2. **Streaming at every step.**
-   * VLM tokens stream in, and a `Chunker` cuts the **first** speakable piece as early as possible: at the first comma or full stop after 3 or more words, or after 8 words at most.
-   * Later pieces follow sentence boundaries, so speech sounds natural.
-   * Each piece is synthesised while the VLM keeps generating, and sent as 100 ms PCM frames that the browser schedules gaplessly.
-3. **Nothing slow on the critical path.**
-   * Keyframes are already encoded (Phase 2).
-   * One HTTP/2 connection to Groq is opened at startup and kept warm every 20 s, so no TLS handshake happens during a turn.
-   * Piper is warmed up at startup.
-   * VLM thinking is off, and replies are capped at 1–2 short sentences.
-4. **Context.**
-   * The last 6 turns of text history are kept.
-   * Only the current turn's images are sent, which bounds tokens.
-   * The prompt states each image's age ("image 1: 2.1 s ago … the last image is the live view").
+### Voice activity detection
 
-**Measuring.** Every turn logs a `turn_metrics` record with: STT, keyframe selection, VLM time to first token, first speakable chunk, first TTS chunk, and **TTFAB**. TTFAB is the time from `speech_end` to the first audio frame written to the socket. Each record also has TTFAB measured from when the voice actually stopped, the speculative head start, and the API-reported prompt tokens. The browser measures its own TTFAB too and sends it back as a `client_metric`.
+Silero VAD v5 runs through ONNX Runtime on CPU.
+
+The streaming segmenter uses:
+
+- Speech-start threshold: 0.5.
+- Speech-end threshold: 0.35.
+- Minimum speech duration: 96 ms.
+- Minimum silence duration: 320 ms.
+- Pre-roll buffer: 256 ms.
+
+Hysteresis prevents rapid switching between speech and silence. Pre-roll helps preserve the beginning of an utterance.
+
+### Phase 1 evaluation
+
+The offline evaluation used six labelled audio files across clean, 20 dB SNR, and 10 dB SNR conditions, with 48 speech turns in total.
+
+| Metric | Result |
+|---|---:|
+| Precision | 0.990 |
+| Recall | 0.979 |
+| F1 | **0.984** |
+| Speech turns detected | 48/48 |
+| False turns | 0 |
+| Median speech-start delay | 97 ms |
+| Median end-of-turn delay | 336 ms |
+| p95 end-of-turn delay | 404 ms |
+
+The VAD inference cost was approximately 0.163 ms per 32 ms frame in the latest evaluation.
+
+### Transport evaluation
+
+Three concurrent simulated clients streamed audio and video with malformed messages injected.
+
+- All clients detected their eight speech turns.
+- No audio frames were dropped.
+- Malformed messages were handled without terminating sessions.
+- Ten abrupt reconnect cycles completed successfully.
 
 ---
 
-## Phase 4: barge-in (interruptions)
+## Phase 2: Dynamic visual buffering
 
-**Detection** runs on every 32 ms microphone frame, in the same task as the VAD, while the agent is talking:
+Sending every webcam frame to a vision-language model would consume unnecessary bandwidth, tokens, and processing time.
 
-* A frame counts toward an interruption if **(a)** Silero's speech probability is ≥ 0.6 and **(b)** it is loud enough.
-* "Loud enough" means at least −34 dBFS, and more than 2× the **predicted echo** of the agent's own voice.
-* 96 ms (3 frames) of such frames confirm a barge-in.
-* This is stricter than normal turn-taking, so coughs and clicks don't stop the agent.
+Phase 2 introduces adaptive capture, frame filtering, keyframe buffering, and per-turn image selection.
 
-**Echo guard (`server/app/echo.py`).** With loudspeakers, the agent's voice leaks back into the mic, and to a VAD it *is* speech.
+### 1. Adaptive capture rate
 
-* The server knows exactly which audio it sent and when playback started. It keeps a loudness envelope of that reference audio.
-* For the last 2 s it correlates the mic loudness with the reference at every delay from 0 to 480 ms. This covers network, audio device and room.
-* At the best-matching delay it fits the leak gain. This gives a prediction of how loud the echo is in each mic frame.
-* **Headphones or good browser echo cancellation:** the mic doesn't follow the reference, so the learned leak is ≈ 0 and interrupting is easy.
-* **Loud speakers:** only speech clearly louder than the echo interrupts.
-* Utterances that start during agent speech and never pass the guard are treated as echo and ignored. They are not sent to speech-to-text as a "user turn".
-* In testing, the estimator learned leak ≈ 0.30 and delay 32–64 ms on the simulated echo, which was 0.30 with 50 ms + network.
+The browser normally captures at up to 5 FPS.
 
-**Cancellation**, in order of urgency, called synchronously from the VAD task:
+- Static scenes can reduce the capture rate to 2 FPS.
+- Scene changes and speech activity can increase it again.
+- This reduces unnecessary image capture and transmission.
 
-1. A `barge_in` stop message is put on a **priority queue** that overtakes queued audio and events.
-2. The browser stops all scheduled audio sources immediately.
-3. The interrupted turn's queued audio frames are **purged**, and the sender drops any that arrive late.
-4. The VLM stream and TTS tasks are **cancelled**. The HTTP stream to Groq is closed.
-5. **Context is kept honest.** The agent works out how much of its reply was actually heard (playback position at interruption). The history stores only that part, plus "[interrupted by the user]", so the next answer follows on correctly.
+### 2. FrameFilter
 
-The user's interrupting speech carries on as a normal turn and is answered.
+The FrameFilter detects meaningful visual changes.
+
+Its processing includes:
+
+- Scaled JPEG decoding.
+- YCbCr conversion and spatial pooling.
+- Local grid-based comparison.
+- Brightness-change detection.
+- Colour-change detection.
+- Shift tolerance for small camera movements.
+- Adaptive noise thresholds.
+- Frame settling and sharpness selection.
+
+A scene change is not immediately treated as a final keyframe. The filter waits for the scene to settle, or selects a sharp frame if motion continues.
+
+### 3. KeyframeBuffer
+
+The buffer stores recent keyframes and encodes them when they are retained, avoiding unnecessary image processing at the end of a speech turn.
+
+### 4. Per-turn selection
+
+When a speech turn ends, the server:
+
+1. Flushes any ongoing scene change.
+2. Includes the newest keyframe.
+3. Selects up to two additional diverse frames from the turn.
+4. Avoids sending near-duplicate images.
+
+This preserves useful visual context without sending every frame to the model.
+
+### Phase 2 evaluation
+
+The synthetic evaluation used three streams of two minutes each at 5 FPS.
+
+| Metric | Result |
+|---|---:|
+| Frames received | 1,800 |
+| Keyframes retained | 66 |
+| Frames dropped | **96.3%** |
+| Scene recall | **55/57 = 96.5%** |
+| Redundant keyframes | 16.7% |
+| Scene-change latency, median | 200 ms |
+| Scene-change latency, p95 | 400 ms |
+| Filter analysis time | 2.25 ms/frame |
+| Filter analysis time, p95 | 2.82 ms |
+| Keyframe encoding | 4.04 ms/keyframe |
+| Filter CPU usage | 1.2% of one core |
+
+Two scenes were missed: a thin purple bottle and an object removed while the lights were off.
+
+### Visual information versus token usage
+
+The following comparison uses the same 58 simulated user turns.
+
+| Method | Current-scene accuracy | Turn coverage | Image tokens/turn |
+|---|---:|---:|---:|
+| All frames | 100% | 100% | 37,959 |
+| Uniform 1 FPS | 91.4% | 95.7% | 8,263 |
+| Single snapshot | 91.4% | 71.6% | 2,048 |
+| **Our selection method** | **94.8%** | **96.6%** | **3,708** |
+
+The selected keyframes used approximately 9.8% of the all-frames token baseline and approximately 55% fewer image tokens than uniform 1 FPS sampling.
+
+A sample of retained keyframes is available in `docs/phase2_keyframes_sample.jpg`.
+
+---
+
+## Phase 3: Pipelined streaming inference
+
+Phase 3 connects speech recognition, visual reasoning, and speech synthesis into a streaming response pipeline.
+
+### Model components
+
+| Stage | Component | Execution |
+|---|---|---|
+| Speech-to-text | Whisper | Groq API |
+| Vision and reasoning | Qwen vision-language model | Groq API |
+| Text-to-speech | Piper | Local CPU |
+
+The project supports mock mode when a Groq API key is unavailable. In mock mode, inference stages are simulated, allowing offline testing of the application pipeline.
+
+### Speculative processing
+
+The system begins processing after a short speech pause rather than waiting for the complete end-of-turn silence interval.
+
+- A speech pause can trigger speculative processing.
+- Generated audio waits behind a gate until the turn is confirmed complete.
+- If the user resumes speaking, speculative work is cancelled.
+
+This overlaps some of the end-of-turn waiting time with model processing.
+
+### Streaming response generation
+
+- VLM output is streamed token by token.
+- A chunker identifies an early speakable phrase.
+- Piper synthesises each text chunk while generation continues.
+- Audio is sent to the browser in small PCM frames.
+
+### End-to-end evaluation
+
+The benchmark used eight scenarios with one run each.
+
+| Scenario | TTFAB |
+|---|---:|
+| Red cup | 575 ms |
+| Milk box | 589 ms |
+| Oil bottle | 556 ms |
+| Blue ball | 502 ms |
+| Count three | 826 ms |
+| Lights off | 1,316 ms |
+| Swap now | 810 ms |
+| First then now | 1,185 ms |
+
+All eight scenarios completed successfully in this benchmark run.
+
+| Metric | Result |
+|---|---:|
+| Completed scenarios | 8/8 |
+| TTFAB p50 | 700 ms |
+| TTFAB p90 | 1,224 ms |
+| TTFAB p95 | 1,270 ms |
+| Maximum TTFAB | 1,316 ms |
+| Median speculative head start | 190 ms |
+| Mean images per turn | 1.25 |
+
+TTFAB is measured from the server's `speech_end` event to the first audio frame written to the socket. The additional VAD silence wait is reported separately.
+
+**Important:** These figures represent one benchmark run per scenario, not a statistically established accuracy or latency guarantee.
+
+### Real-browser observation
+
+A real Chrome interaction successfully identified an object held in front of the webcam and generated a spoken answer.
+
+One observed turn recorded approximately:
+
+- TTFAB: 968 ms from the server's speech-end event.
+- STT: 267 ms.
+- VLM time to first token: 603 ms.
+- TTS first chunk: 270 ms.
+
+These are observations from an individual interaction, not aggregate benchmark results.
+
+---
+
+## Phase 4: Barge-in and echo guard
+
+Phase 4 implements interruption handling so a user can speak while the agent is generating or playing a response.
+
+### Interruption detection
+
+The system monitors microphone frames while the agent is speaking.
+
+The implementation checks:
+
+- Silero speech probability.
+- Minimum microphone loudness.
+- Loudness relative to predicted speaker echo.
+- A minimum duration before confirming an interruption.
+
+The configured minimum interruption duration is 96 ms.
+
+### Reference-based echo guard
+
+The agent's own playback can leak into the microphone, especially when loudspeakers are used.
+
+The echo estimator uses previously transmitted audio as a reference:
+
+1. It maintains a loudness envelope for the reference audio.
+2. It compares microphone loudness against the reference across possible delays.
+3. It estimates the echo delay and leakage gain.
+4. It predicts how loud the agent's echo should be.
+5. The interruption detector uses that prediction to distinguish likely user speech from playback leakage.
+
+### Interruption cancellation
+
+When a barge-in is confirmed, the implementation:
+
+1. Sends a priority stop event to the browser.
+2. Stops scheduled browser audio playback.
+3. Purges queued audio.
+4. Cancels the active response-generation task.
+5. Cancels associated VLM and TTS work.
+6. Records the portion of the response that was actually played.
+
+### Phase 4 verification status
+
+The interruption and echo-guard code is implemented, and offline VAD, vision, and transport evaluations have been completed.
+
+However, a successful live barge-in measurement was not obtained during final verification. The live test encountered a Groq daily quota error before the interruption could be confirmed.
+
+Therefore, this repository does **not** claim verified live interruption latency, zero false interruptions, or successful real-browser echo suppression.
+
+The implementation should be evaluated using `scripts/bench_bargein.py` and a successful live browser test before publishing interruption performance figures.
 
 ---
 
 ## Quick start
 
-### Step 0: API key and voice (Phase 3)
+### Requirements
 
-1. Get a free key at https://console.groq.com (no card).
-2. Copy `.env.example` to `.env` and set `GROQ_API_KEY=...`.
-3. Download the Piper voice once (about 60 MB): `python scripts/setup_models.py`. The Docker build does this for you.
+- Python 3.10 or newer.
+- Google Chrome or Microsoft Edge.
+- Microphone and webcam.
+- Groq API key for real STT and VLM inference.
+- Piper voice model for local speech synthesis.
 
-### Option A: Docker (recommended)
-
-```bash
-docker compose up --build
-```
-
-Open **http://localhost:8000** in **Chrome**, click **Start mic + camera** and allow access.
-
-### Option B: Local Python 3.10+
-
-Windows (PowerShell):
+### Setup on Windows
 
 ```powershell
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
+python scripts/setup_models.py
+copy .env.example .env
+```
+
+Open `.env` and configure:
+
+```env
+GROQ_API_KEY=your_api_key_here
+```
+
+Do not commit `.env` or publish API keys.
+
+Start the server:
+
+```powershell
 uvicorn server.app.main:app --host 0.0.0.0 --port 8000
 ```
 
-macOS and Linux:
+Open:
+
+`http://localhost:8000`
+
+Click **Start mic + camera** and grant browser permissions.
+
+### Docker
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn server.app.main:app --host 0.0.0.0 --port 8000
+docker compose up --build
 ```
 
-> The page must be opened as `http://localhost:8000` (not your IP address). Browsers only allow camera and mic on `localhost` or `https`.
+Open `http://localhost:8000`.
 
 ---
 
-## Testing
+## Testing and evaluation
 
-### 1. Live, in the browser
-Speak, pause and speak again. The badge switches to **speaking**, and the event log shows `speech_start` / `speech_end` with timings. The Transport panel shows RTT, frames per second, bitrate, drops and VAD inference time.
+### VAD
 
-### 2. VAD precision (offline, labelled data)
 ```bash
-python scripts/eval_vad.py            # current settings
-python scripts/eval_vad.py --sweep    # compare 5 threshold settings
+python scripts/eval_vad.py
+python scripts/eval_vad.py --sweep
 ```
-`tests/data/` holds 6 labelled files: clean, 20 dB SNR and 10 dB SNR, 48 utterances in total. They include non-speech distractors (beeps, keyboard clicks, knocks) that must **not** trigger a turn. Regenerate them with `scripts/make_test_audio.py` (needs `espeak-ng`).
 
-To test your own voice, record a 16 kHz mono WAV, write `start_s,end_s` rows into a CSV with the same name, then run `python scripts/eval_vad.py my.wav`.
+### Visual filtering
 
-### 3. Frame filtering (Phase 2)
 ```bash
-python scripts/eval_vision.py                       # synthetic labelled webcam stream, 3 x 2 min
-python scripts/eval_vision.py --sheet kept.jpg      # + contact sheet of the kept keyframes
+python scripts/eval_vision.py
+python scripts/eval_vision.py --sheet kept.jpg
 ```
-The synthetic stream (`scripts/synth_video.py`) has ground-truth scene labels. It shows objects being held up, removed, moved, swapped and relabelled, the light switching off and the background changing. It also includes nuisances that must **not** count as new information:
-* sensor noise
-* a person who sways constantly
-* exposure flicker
-* camera jitter
-* a hand waving through the frame
 
-To evaluate on **your own webcam**:
-1. Start the server with `RECORD_FRAMES=1`, use the page, then stop.
-2. Run `python scripts/eval_vision.py --frames logs/frames/<session_id> --sheet kept.jpg`.
+### End-to-end benchmark
 
-### 4. End-to-end latency and visual-verbal accuracy (Phase 3, server running)
+With the server running and a working Groq API key:
+
 ```bash
-python scripts/bench_e2e.py                 # 8 scenarios x 3 repeats = 24 runs, about 4 minutes
-python scripts/bench_e2e.py --repeats 5     # more runs for tighter percentiles
+python scripts/bench_e2e.py --repeats 1 --gap 60
 ```
-Each run opens a fresh session. It streams a synthetic camera scene with **known** content and a **spoken question** (`tests/data/questions/*.wav`), then waits for the spoken answer.
 
-Scenarios: a red cup, a box labelled MILK, a bottle labelled OIL, a blue ball, three objects to count, lights off. Two scenarios **change the scene while the question is being asked** ("what am I holding now?", "what did I show you first, and what now?"), which tests the Phase 2 buffering.
+### Barge-in benchmark
 
-The script prints TTFAB p50/p90/p95/max (server-side, client-side, and from the end of the voice), a stage breakdown, and accuracy per scenario. It saves `logs/bench-<time>.md`, which is ready to paste into a report. Run the server with `SAVE_TURN_IMAGES=1` to also keep the exact images the model saw for each turn.
+With the server running:
 
-### 5. Barge-in (Phase 4, server running)
 ```bash
-python scripts/bench_bargein.py               # 10 interrupt + 5 echo-only runs, simulated speakers (echo -10 dB)
-python scripts/bench_bargein.py --echo 0      # headphones
-python scripts/bench_bargein.py --echo 0.6    # very loud speakers
+python scripts/bench_bargein.py
 ```
-The script simulates a user with **loudspeakers**: the agent's audio is mixed back into the microphone with a 50 ms delay.
 
-* **Interrupt runs:** the user speaks over the answer. The script measures:
-  * detection time
-  * confirmed → stop sent / received
-  * user onset → playback stopped
-  * stale audio after the stop
-  * generation cancellation time
-  * whether the interruption is answered afterwards
-* **Echo-only runs:** nobody interrupts, so any barge-in is a false positive.
+Run this benchmark successfully before reporting interruption performance.
 
-### 6. Profile report from real use
+### Transport robustness
+
 ```bash
-python scripts/report_metrics.py --last 1     # e.g. right after recording your demo
+python scripts/ws_simulator.py
+python scripts/ws_simulator.py --sessions 3 --chaos
+python scripts/ws_simulator.py --reconnects 10
 ```
-This aggregates `logs/session-*.jsonl` into p50/p90/p95 tables: TTFAB, stage breakdown, barge-in, and pipeline health.
 
-### 7. Transport robustness (with the server running)
+### Session metrics
+
 ```bash
-python scripts/ws_simulator.py                    # 1 simulated client, real-time
-python scripts/ws_simulator.py --sessions 5       # 5 clients at once
-python scripts/ws_simulator.py --chaos            # + malformed messages
-python scripts/ws_simulator.py --reconnects 10    # abrupt disconnects
+python scripts/report_metrics.py --last 1
 ```
-The simulator also streams the synthetic webcam video and follows the server's `video_rate` requests. For each turn it prints how many images were selected, their tokens, the naive token count and the selection time.
 
 ---
 
-## Phase 1 results
+## Project structure
 
-Measured on a 2-vCPU cloud Linux machine, CPU only. Re-run on your machine and update this table.
+```text
+server/
+  app/
+    main.py
+    session.py
+    agent.py
+    vad.py
+    vision.py
+    echo.py
+    llm.py
+    tts.py
+    events.py
+    protocol.py
+    metrics.py
+    config.py
+  models/
+    silero_vad.onnx
+    piper/
 
-**VAD (`eval_vad.py`, default config, 48 labelled utterances, 6 files)**
+client/
+  index.html
+  app.js
+  audio-worklet.js
+  style.css
 
-| Condition | Precision | Recall | F1 | Turns detected | False turns | Median start delay | Median end-of-turn delay |
-|---|---|---|---|---|---|---|---|
-| Clean | 0.994 | 0.984 | 0.989 | 16/16 | 0 | 97 ms | 336 ms |
-| 20 dB SNR | 0.991 | 0.981 | 0.986 | 16/16 | 0 | 95 ms | 326 ms |
-| 10 dB SNR | 0.983 | 0.972 | 0.977 | 16/16 | 0 | 94 ms | 354 ms |
-| **All** | **0.990** | **0.979** | **0.984** | **48/48** | **0** | 97 ms | 336 ms (p95 404) |
+scripts/
+  eval_vad.py
+  eval_vision.py
+  bench_e2e.py
+  bench_bargein.py
+  report_metrics.py
+  ws_simulator.py
+  setup_models.py
+  synth_video.py
+  make_test_audio.py
+  make_questions.py
 
-VAD inference cost: about **0.15 ms per 32 ms frame**, under 0.5% of one CPU core.
+docs/
+  DEMO_SCRIPT.md
+  phase2_keyframes_sample.jpg
 
-**Transport (`ws_simulator.py`)**
+tests/
+  data/
 
-* 3 concurrent clients, each streaming 29 s of audio plus 5 fps video, with about 2% malformed messages injected (`--chaos`).
-  * Every client received audio at the full 31 frames/s with 0 audio frames dropped.
-  * All 8 turns were detected per client, identical across clients.
-  * Malformed messages were reported as errors and the sessions kept running.
-  * Local round-trip time was about 1.5 ms median.
-* 10 abrupt disconnect/reconnect cycles: 10/10 OK, and `/health` returned to 0 active sessions.
-* Real Chrome with a WAV file as the fake microphone (44.1 kHz → 16 kHz in the worklet): every utterance was detected, with no JS errors.
-
-**Note on end-of-turn delay.** The silence wait (`VAD_MIN_SILENCE_MS`, default 320 ms) is a deliberate trade-off. A lower value responds faster but risks cutting users off mid-sentence. TTFAB in Phase 3 is measured from the `speech_end` event, and this delay is reported separately.
-
-## Phase 2 results
-
-Measured with `eval_vision.py` on 3 synthetic streams of 2 min each at 5 fps: 1,800 frames, 57 distinct scenes and 58 simulated user turns.
-
-**Frame filter**
-
-| Metric | Result |
-|---|---|
-| Frames dropped | **96.3%** (66 keyframes kept from 1,800 frames) |
-| Scene recall (scenes that got a keyframe) | **55 / 57 = 96.5%** |
-| Change latency (scene stable → keyframe) | median **200 ms**, p95 400 ms |
-| Redundant keyframes | 16.7%. Most are intentional "sharper copy" replacements; they cost encode time only, not model tokens |
-| Analysis cost | 2.8 ms per frame |
-| Encode cost | 3.0 ms per keyframe |
-| Total filter CPU | **1.4% of one core** |
-
-The 2 missed scenes are a thin purple bottle that ended up in a "change" frame taken at the very end of the motion, and an object removed while the lights were off (very low contrast).
-
-**Information kept vs tokens, per user turn**
-
-| Method | Current scene correct | Scenes in turn covered | Image tokens / turn | Tokens vs all frames |
-|---|---|---|---|---|
-| All frames in the turn | 100% | 100% | 37,959 | 100% |
-| Uniform 1 fps | 91.4% | 95.7% | 8,263 | 21.8% |
-| Single snapshot at end of speech | 91.4% | 71.6% | 2,048 | 5.4% |
-| **Ours (≤3 diverse keyframes)** | **94.8%** | **96.6%** | **3,708** (1.8 images) | **9.8%** |
-
-* **Against uniform 1 fps:** ours covers more of what was shown, with **55% fewer image tokens**. Uniform 1 fps would also exceed Groq's limit of 3 images per request on any turn longer than 3 s.
-* **Against a single snapshot:** ours covers 25 percentage points more, and gets the current scene right more often. It only adds a second image when the scene actually changed during the turn.
-* **Selection time:** about 1–3 ms per session on a 2-vCPU machine, and up to about 15 ms with two simulated sessions sharing the CPU.
-
-Image tokens use Groq's documented fixed cost of **2,048 tokens per image** for `qwen/qwen3.8-27b` (`VISION_TOKENS_PER_IMAGE`; set it to 0 for a size-based estimate). Phase 3 logs the real prompt-token count from the API for every turn.
-
-A sample of kept keyframes is in `docs/phase2_keyframes_sample.jpg`.
-
-
----
-
-## Phase 3 results
-
-**Mock mode (measured here; no API key, espeak voice).** Model latencies are simulated: speech-to-text 180 ms, VLM first token 250 ms.
-
-| Run | TTFAB p50 | p95 | From voice end p50 | Speculative head start | Framework overhead |
-|---|---|---|---|---|---|
-| `bench_e2e.py`, 8 runs | 290 ms | 305 ms | 611 ms | 193 ms | < 10 ms |
-
-Framework overhead is everything that isn't model time: VAD, keyframe selection, queues, WebSocket, chunking. TTFAB here is 180 + 287 (first speakable chunk) + 11 (TTS) − 193 (head start) ≈ 285 ms, against 290 ms measured.
-
-**Real models:** run `python scripts/bench_e2e.py` with your key and paste `logs/bench-<time>.md` here. TTFAB will mostly depend on your network round-trip time to Groq. The server logs this at startup and `/health` shows it.
-
----
-
-## Phase 4 results
-
-Measured with `bench_bargein.py` in mock mode. Barge-in timing doesn't depend on the models: it is VAD + queues + WebSocket + browser.
-
-| Condition | Interruptions caught | User onset → playback stopped (p50 / p95) | Confirmed → stopped at client (p50 / p95) | False barge-ins |
-|---|---|---|---|---|
-| Speakers, echo −10 dB (20 runs, 8 echo-only) | **12/12** | **98 / 100 ms** | **0.6 / 1.0 ms** | **0 / 20** |
-| Headphones, no echo (9 runs) | 6/6 | 66 / 67 ms | < 1 ms | 0 / 9 |
-| Very loud speakers, echo −4 dB (9 runs) | 5/6 | 419 / 956 ms | < 2 ms | 0 / 9 |
-
-* **0 stale audio frames** played after a stop, in every run.
-* When the model was still generating (5 runs), VLM + TTS were fully cancelled within **0.6 ms** of the decision.
-* The interruption was answered afterwards in every detected case.
-* **Real Chrome:** confirmed → audio silent in **43 ms**. 40 ms of that is the audio device's own output latency (`AudioContext.outputLatency`). The stop call itself takes 0.1 ms.
-* **Very loud speakers:** the user is barely louder than the echo, so detection waits for a syllable that is clearly above it. This is the deliberate trade-off: never interrupting yourself matters more than speed in that setting. Browser echo cancellation or headphones avoid it.
-* The 150 ms requirement is met for cancellation (confirmed → playback stopped and generation cancelled: < 2 ms + network one-way). It is also met end to end from the user's first syllable in normal conditions (≈ 66–100 ms).
-
-## Final optimisations summary
-
-| Where | Optimisation | Effect |
-|---|---|---|
-| Ingestion | 16 kHz PCM16 in 32 ms frames from an AudioWorklet; single-writer sender; bounded queues with drop-oldest | No blocking, 0 audio drops under load |
-| VAD | Silero ONNX directly (no PyTorch), hysteresis, pre-roll | 0.15 ms per frame, F1 0.98 |
-| Vision | DCT-scaled JPEG decode, shift-tolerant grid diff, settle and sharpest-frame logic, adaptive capture fps | 96% of frames dropped at 1.4% CPU |
-| Vision → model | Pre-encoded keyframes; ≤ 3 diverse images per turn | 55% fewer tokens than 1 fps sampling |
-| Turn-taking | Speculative start at 128 ms of silence, gated audio | About 190 ms hidden |
-| Inference | Warm HTTP/2 connection with keepalive, thinking off, short-answer prompt, streaming | No TLS on the critical path |
-| Speech out | Early first chunk (3–8 words), sentence chunks after; TTS overlapped with generation; 100 ms frames; 20 ms jitter buffer | First audio after the first clause, not the full reply |
-| Barge-in | Priority queue, purge, task cancel, delay-estimating echo guard | < 2 ms to stop; 0 false interruptions |
-
----
-
-## Configuration
-
-Copy `.env.example` to `.env`. Every VAD value can be tuned with no code changes:
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `VAD_START_THRESHOLD` | 0.5 | probability needed to count as speech |
-| `VAD_END_THRESHOLD` | 0.35 | probability below which counts as silence |
-| `VAD_MIN_SPEECH_MS` | 96 | speech needed before `speech_start` fires |
-| `VAD_MIN_SILENCE_MS` | 320 | silence needed before `speech_end` fires |
-| `VAD_PRE_ROLL_MS` | 256 | audio kept from before speech start |
-| `VISION_CHANGE_THRESHOLD` | 8 | local change (grey levels) that counts as new information |
-| `VISION_BRIGHT_THRESHOLD` | 25 | overall brightness change that counts (light on/off) |
-| `VISION_SETTLE_THRESHOLD` / `_FRAMES` | 6 / 2 | how calm, and for how many frames, before keeping |
-| `VISION_MAX_SETTLE_MS` | 800 | keep the sharpest frame if motion never stops |
-| `VISION_MAX_IMAGES` | 3 | most images sent to the model per turn |
-| `VISION_MAX_SIDE` | 512 | longest side of images sent to the model |
-| `VISION_FPS_HIGH` / `_LOW` / `_STATIC_AFTER_S` | 5 / 2 / 3 | adaptive capture rate |
-| `RECORD_FRAMES` | 0 | `1` saves every received frame to `logs/frames/` for offline eval |
-| `GROQ_API_KEY` | – | enables real models (otherwise mock mode) |
-| `STT_MODEL` / `VLM_MODEL` | whisper-large-v3-turbo / qwen/qwen3.8-27b | Groq model IDs |
-| `VLM_REASONING_EFFORT` | none | turns Qwen "thinking" off |
-| `VLM_MAX_TOKENS` | 150 | reply length cap |
-| `VAD_SPECULATIVE_MS` | 128 | silence before the reply pipeline starts early (0 = off) |
-| `TTS_VOICE` | piper en_US-lessac-medium | path to a Piper `.onnx` voice |
-| `TTS_FIRST_MIN_WORDS` / `_MAX_WORDS` | 3 / 8 | how early the first audio chunk is cut |
-| `SAVE_TURN_IMAGES` | 0 | `1` saves the images sent to the VLM each turn |
-| `BARGE_IN` | 1 | `0` disables interruptions |
-| `BARGE_THRESHOLD` / `BARGE_MIN_MS` | 0.6 / 96 | speech confidence and duration needed to interrupt |
-| `BARGE_MIN_RMS` | 0.02 | minimum loudness (≈ −34 dBFS) to interrupt |
-| `BARGE_ECHO_GUARD` / `_GAIN` | 1 / 2.0 | echo guard on; user must be this many times louder than the predicted echo |
-| `BARGE_ECHO_WINDOW_MS` | 480 | largest echo delay searched (raise it for a remote server with high network latency) |
-
-## Project layout
-
-```
-server/app/
-  main.py        FastAPI app: /ws, /health, serves the client
-  session.py     per-connection pipeline (receiver, vad, video, sender, logger, stats)
-  vad.py         Silero ONNX wrapper + streaming segmenter
-  vision.py      FrameFilter, KeyframeBuffer, per-turn selection (Phase 2)
-  agent.py       speculative turns, streaming VLM -> chunker -> TTS, metrics (Phase 3); barge-in handling (Phase 4)
-  echo.py        reference-based echo estimate for barge-in (Phase 4)
-  llm.py         Groq client (Whisper STT + Qwen VLM, warm HTTP/2) and mock client
-  tts.py         Piper (local) and espeak TTS
-  events.py      async publish/subscribe EventBus
-  protocol.py    binary message format
-  metrics.py     JSONL session logs
-  config.py      settings (env overridable)
-server/models/silero_vad.onnx   Silero VAD v5 (MIT licence)
-client/          index.html, app.js, audio-worklet.js, style.css
-scripts/         eval_vad.py, eval_vision.py, bench_e2e.py, bench_bargein.py, report_metrics.py,
-                 ws_simulator.py, setup_models.py,
-                 synth_video.py, make_test_audio.py, make_questions.py
-docs/            phase2_keyframes_sample.jpg
-tests/data/      labelled VAD test audio; questions/ = spoken benchmark questions
-logs/            session-<id>.jsonl (one line per event)
+logs/
 ```
 
-## Troubleshooting
+---
 
-* **No camera or mic prompt:** use `http://localhost:8000`, not `127.0.0.1` or a LAN IP, and use Chrome or Edge.
-* **"Address already in use":** another program has port 8000. Use `--port 8001` and open that port instead.
-* **The agent interrupts itself:** the echo guard should prevent this. If it still happens with very loud speakers, turn the volume down, use headphones, or raise `BARGE_ECHO_GAIN` to 3.
-* **The agent won't stop when you talk over it:** speak up a little, or lower `BARGE_ECHO_GAIN` to 1.5. With headphones you can set `BARGE_ECHO_GUARD=0`.
-* **Header shows "MOCK MODE":** `GROQ_API_KEY` isn't set. Check that `.env` is in the project root and restart the server.
-* **"Piper voice not found":** run `python scripts/setup_models.py`.
-* **Groq `429` errors:** you've hit the free-tier rate limit. Increase `--gap` in `bench_e2e.py` or wait a minute.
+## Limitations and future work
+
+- Complete a successful live barge-in test in Chrome.
+- Measure interruption latency under headphones and loudspeaker conditions.
+- Verify false-interruption behaviour under real acoustic echo.
+- Run repeated end-to-end benchmarks to obtain more reliable latency percentiles.
+- Evaluate visual filtering under a broader range of real webcam conditions.
+- Add more detailed browser screenshots and benchmark visualisations to the documentation.
+
+---
+
+## Technologies used
+
+- Python and FastAPI
+- WebSockets and asyncio
+- JavaScript and AudioWorklet
+- Silero VAD and ONNX Runtime
+- Groq API for speech recognition and vision-language inference
+- Piper TTS
+- OpenCV and NumPy
+- Docker
+
+## Acknowledgements
+
+The project uses Silero VAD, Piper TTS, and the Groq inference platform. Refer to their respective documentation and licences for model and software attribution.
+
